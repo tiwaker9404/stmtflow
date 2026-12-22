@@ -9,10 +9,12 @@ isolation, per-file deadline, atomic writes, and a layout registry that makes ne
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import time
 import traceback
+import uuid
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -23,8 +25,9 @@ from .amounts import infer_order, looks_like_date, parse_date
 from .chain import run_chain
 from .extract import extract_rows, initial_models, refine_models, scan_labels, tokenise
 from .layout import find_layout
-from .models import ACCEPTED, ACCEPTED_UNVERIFIED, FAILED, PARSER_VERSION, REVIEW, Config, Statement, Txn
+from .models import ACCEPTED, ACCEPTED_UNVERIFIED, APPROVED, FAILED, PARSER_VERSION, REJECTED, REVIEW, Config, Statement, Txn
 from .reader import read_pages, sha256_file, word_count
+from .store import atomic_write, output_name, remove_others, write_csv
 from .validate import validate
 
 
@@ -111,20 +114,6 @@ def _worker(args):
         return st.to_json()
 
 
-def _atomic_write(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
-    os.replace(tmp, path)
-
-
-def write_csv(result: dict, path: Path) -> None:
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["date", "description", "debit", "credit", "balance", "page"])
-        for t in result["transactions"]:
-            w.writerow([t["date"], t["description"], t["debit"] or "", t["credit"] or "", t["balance"] or "", t["page"]])
-
-
 class LayoutRegistry:
     """Per-layout health, persisted between runs. New or changed layouts show up here before they hurt."""
 
@@ -144,7 +133,7 @@ class LayoutRegistry:
                                       "example": result["file"]})
         e["files"] += 1
         status = result["status"]
-        key = "accepted" if status in (ACCEPTED, ACCEPTED_UNVERIFIED) else status
+        key = "review" if "decision" in result else "accepted" if status in (ACCEPTED, ACCEPTED_UNVERIFIED) else status
         e[key] = e.get(key, 0) + 1
         if status == ACCEPTED and result["layout"]["date_order"]:
             e["date_order"] = result["layout"]["date_order"]
@@ -153,7 +142,7 @@ class LayoutRegistry:
         return {fp: {"date_order": e.get("date_order")} for fp, e in self.data.items() if e.get("date_order")}
 
     def save(self) -> None:
-        _atomic_write(self.path, self.data)
+        atomic_write(self.path, self.data)
 
 
 def collect_pdfs(inputs: list) -> list:
@@ -168,16 +157,20 @@ def process_batch(inputs: list, out_dir: str, cfg: Optional[Config] = None, work
                   csv_out: bool = False, use_cache: bool = True, progress=None) -> dict:
     cfg = cfg or Config()
     out = Path(out_dir)
-    for sub in ("accepted", "review", "failed", "cache"):
+    for sub in ("accepted", "review", "failed", "rejected", "decisions", "cache"):
         (out / sub).mkdir(parents=True, exist_ok=True)
     registry = LayoutRegistry(out / "layouts.json")
     priors = registry.priors()
     paths = collect_pdfs(inputs)
+    run_id = uuid.uuid4().hex[:8]
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # Settings change the outcome, so a result cached under other settings must not be reused.
+    settings = hashlib.sha256(repr(cfg).encode()).hexdigest()[:8]
     t0 = time.monotonic()
 
     results, todo, cached = [], [], 0
     for p in paths:
-        key = f"{sha256_file(p)}-{PARSER_VERSION}.json"
+        key = f"{sha256_file(p)}-{PARSER_VERSION}-{settings}.json"
         cp = out / "cache" / key
         if use_cache and cp.exists():
             results.append((p, json.loads(cp.read_text()), True))
@@ -186,11 +179,21 @@ def process_batch(inputs: list, out_dir: str, cfg: Optional[Config] = None, work
             todo.append((p, cp))
 
     def finish(p, res, from_cache):
-        res["file"] = os.path.basename(p)
-        folder = {ACCEPTED: "accepted", ACCEPTED_UNVERIFIED: "accepted", REVIEW: "review"}.get(res["status"], "failed")
-        _atomic_write(out / folder / (Path(p).stem + ".json"), res)
-        if csv_out and folder == "accepted":
-            write_csv(res, out / folder / (Path(p).stem + ".csv"))
+        decided = out / "decisions" / f"{res['sha256']}.json"
+        if decided.exists():                      # a person already settled this document: never ask twice
+            res = json.loads(decided.read_text(encoding="utf-8"))
+        stem = Path(p).stem
+        name = output_name(out, stem, res["sha256"])
+        folder = {ACCEPTED: "accepted", ACCEPTED_UNVERIFIED: "accepted", APPROVED: "accepted",
+                  REVIEW: "review", REJECTED: "rejected"}.get(res["status"], "failed")
+        target = out / folder / f"{name}.json"
+        before = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+        res["file"], res["source"] = os.path.basename(p), os.path.abspath(p)
+        res["first_seen"] = res.get("first_seen") or before.get("first_seen") or now
+        atomic_write(target, res)
+        if folder == "accepted" and (csv_out or "decision" in res):
+            write_csv(res, target.with_suffix(".csv"))
+        remove_others(out, name, res["sha256"], folder)
         results.append((p, res, from_cache))
         if progress:
             progress(len(results), len(paths), res)
@@ -202,7 +205,7 @@ def process_batch(inputs: list, out_dir: str, cfg: Optional[Config] = None, work
     if workers <= 1:
         for p, cp in todo:
             res = _worker((p, cfg, priors))
-            _atomic_write(cp, res)
+            atomic_write(cp, res)
             finish(p, res, False)
     elif todo:
         with ProcessPoolExecutor(max_workers=workers) as ex:
@@ -210,7 +213,7 @@ def process_batch(inputs: list, out_dir: str, cfg: Optional[Config] = None, work
             for fut in as_completed(futs):
                 p, cp = futs[fut]
                 res = fut.result()
-                _atomic_write(cp, res)
+                atomic_write(cp, res)
                 finish(p, res, False)
 
     # run log + layout registry (written by the parent only: no races)
@@ -222,15 +225,15 @@ def process_batch(inputs: list, out_dir: str, cfg: Optional[Config] = None, work
             new_layouts += is_new
             registry.update(res)
             log.write(json.dumps({
-                "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "file": res["file"], "sha256": res["sha256"],
-                "status": res["status"], "layout": fp, "new_layout": is_new, "cached": from_cache,
+                "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "run": run_id, "file": res["file"], "sha256": res["sha256"],
+                "status": res["status"], "by_person": "decision" in res, "layout": fp, "new_layout": is_new, "cached": from_cache,
                 "errors": [f["code"] for f in res["findings"] if f["severity"] == "error"],
                 "rows": res["stats"].get("rows"), "seconds": res["stats"].get("seconds"),
             }) + "\n")
     registry.save()
 
     statuses = Counter(r["status"] for _, r, _ in results)
-    codes = Counter(f["code"] for _, r, _ in results for f in r["findings"] if f["severity"] == "error")
+    codes = Counter(f["code"] for _, r, _ in results for f in r["findings"] if f["severity"] == "error" and "decision" not in r)
     pages = sum(r["stats"].get("pages", 0) for _, r, c in results if not c)
     wall = time.monotonic() - t0
     summary = {
@@ -239,7 +242,7 @@ def process_batch(inputs: list, out_dir: str, cfg: Optional[Config] = None, work
         "pages_per_second": round(pages / wall, 1) if wall > 0 and pages else None,
         "layouts": {fp: {k: v for k, v in e.items() if k in ("roles", "files", "accepted", "review", "failed")} for fp, e in registry.data.items()},
     }
-    _atomic_write(out / "summary.json", summary)
+    atomic_write(out / "summary.json", summary)
     with open(out / "index.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["file", "status", "layout", "rows", "errors"])
