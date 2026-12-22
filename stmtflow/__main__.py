@@ -1,4 +1,4 @@
-"""Command line: python -m stmtflow extract|batch|synth|bench ..."""
+"""Command line: python -m stmtflow extract|batch|review|dashboard|synth ..."""
 from __future__ import annotations
 
 import argparse
@@ -25,6 +25,16 @@ def main(argv=None) -> int:
     b.add_argument("--no-cache", action="store_true")
     b.add_argument("--allow-unverified", action="store_true")
 
+    r = sub.add_parser("review", help="open the review queue of a batch folder in the browser (this machine only)")
+    r.add_argument("out", help="the folder batch wrote to")
+    r.add_argument("--by", required=True, help="reviewer's name, recorded with every decision")
+    r.add_argument("--port", type=int, default=8000)
+    r.add_argument("--manual-minutes", type=float, help="your own figure for doing one statement by hand; adds a before/after to the dashboard")
+
+    d = sub.add_parser("dashboard", help="write the dashboard to OUT/dashboard.html and print the numbers")
+    d.add_argument("out")
+    d.add_argument("--manual-minutes", type=float)
+
     s = sub.add_parser("synth", help="generate N synthetic statements with exact ground truth")
     s.add_argument("out")
     s.add_argument("-n", type=int, default=50)
@@ -41,6 +51,24 @@ def main(argv=None) -> int:
         summary = process_batch(a.inputs, a.out, Config(allow_unverified=a.allow_unverified), workers=a.workers,
                                 csv_out=a.csv, use_cache=not a.no_cache, progress=prog)
         print(json.dumps({k: v for k, v in summary.items() if k != "layouts"}, indent=2))
+        return 0
+    if a.cmd == "review":
+        from .webapp import make_server
+        server = make_server(a.out, a.by, a.port, a.manual_minutes)
+        print(f"Review queue: http://127.0.0.1:{server.server_address[1]}  (Ctrl+C to stop)", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return 0
+    if a.cmd == "dashboard":
+        from pathlib import Path
+        from .dashboard import measure, render
+        m = measure(a.out, a.manual_minutes)
+        target = Path(a.out) / "dashboard.html"
+        target.write_text(render(m), encoding="utf-8")
+        print(json.dumps(m, indent=2))
+        print(f"wrote {target}", file=sys.stderr)
         return 0
     if a.cmd == "synth":
         from .synth import generate_corpus

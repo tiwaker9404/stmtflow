@@ -12,6 +12,8 @@ PARSER_VERSION = "0.2.0"
 ACCEPTED = "accepted"                    # no errors AND at least one independent check passed
 ACCEPTED_UNVERIFIED = "accepted_unverified"  # no errors, but nothing to verify against (opt-in)
 REVIEW = "review"                        # something failed a check: a human should look
+APPROVED = "approved_by_person"          # a reviewer approved it without arithmetic proof, with a written reason
+REJECTED = "rejected"                    # a reviewer said the document can't be used, with a written reason
 FAILED = "failed"                        # could not be read at all (scanned, no table, exception)
 
 
@@ -35,7 +37,7 @@ class Txn:
     balance: Optional[Decimal]
     page: int
     top: float                           # y position on the page, so a reviewer can jump to the row
-    sign_source: str                     # column | marker | balance_delta | unresolved
+    sign_source: str                     # column | marker | balance_delta | reviewer | unresolved
 
     @property
     def debit(self) -> Optional[Decimal]:

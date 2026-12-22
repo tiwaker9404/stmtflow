@@ -53,14 +53,17 @@ pip install -e ".[dev]"            # pdfplumber (+ reportlab, pytest, pypdf for 
 
 python -m stmtflow extract statement.pdf                    # JSON on stdout; exit 0 accepted, 3 review, 4 failed
 python -m stmtflow batch statements/ -o out/ -w 4 --csv     # folders in, accepted/ review/ failed/ out
+python -m stmtflow review out/ --by "Your name"              # settle the exceptions in the browser
+python -m stmtflow dashboard out/                           # out/dashboard.html and the numbers
 python -m stmtflow synth corpus/ -n 200                     # synthetic statements + exact ground truth
-python -m pytest tests -q                                   # 21 tests
+python -m pytest tests -q                                   # 35 tests
 python bench/run_bench.py 1000 --first 20000                # accuracy and silent-error count
 python bench/tamper_bench.py corpus/                        # fault injection
+python bench/review_bench.py 1000                           # what is left for a person
 ```
 
-`examples/` has three small PDFs and the output folder produced from them (one accepted, one multi-page newest-first
-accepted, one in `review/` with the reason).
+`examples/` has three small PDFs: one is accepted, one is multi-page and newest-first and accepted, one goes to review.
+Try the whole loop with `python -m stmtflow batch examples -o out && python -m stmtflow review out --by you`.
 
 Output per statement (abridged):
 
@@ -73,6 +76,26 @@ Output per statement (abridged):
 ```
 
 `page` and `top` let a reviewer jump to the row. `sign_source` says how the sign was decided.
+
+## When a statement stops
+
+`review` opens a queue on your own machine, oldest first. The page is on one side with the problem row highlighted, the
+extracted rows are on the other. Fix what's wrong, check again, then decide:
+
+![Review screen: a synthetic statement with its first row highlighted, beside the extracted rows](docs/review.png)
+
+- **Accept** works only when the checks pass after the correction. An amount that isn't printed on that page needs a note.
+- **Approve without proof** is for statements with nothing to check against. It needs a written reason and gets its own
+  status, `approved_by_person`, so it is never counted as verified.
+- **Reject** needs a reason too.
+
+Every decision is kept in `decisions.jsonl`: who, when, how long, and each value before and after. Running the batch
+again never reopens a settled statement. [docs/procedure.md](docs/procedure.md) is the written procedure for whoever
+runs this day to day.
+
+The dashboard shows the share that needed no one, what is waiting and for how long, why statements stop, which layouts
+cause it, and the median time per exception. Give it `--manual-minutes` with your own figure for doing one by hand and
+it adds a before and after, labelled as your estimate.
 
 ## Results (all on synthetic statements; read the limits)
 
@@ -90,6 +113,20 @@ that the review queue caught. Row-level exactness over all 44,203 rows: 99.69%.
 **Fault injection** (`bench/tamper_bench.py`, run on a separate 300-statement set, 264 accepted): change one digit of
 one printed amount in an accepted statement and re-run. On 481 altered statements, 479 went to review, 2 were accepted but carry a `first_row_amount_unverified`
 warning (see limits), 0 were accepted silently.
+
+**What is left for a person** (`bench/review_bench.py`, the same 116 reviewed statements, corrected by a script that knows
+the answer, so this says nothing about how fast a real person is):
+
+| After correction | Statements |
+|---|---|
+| Passes every check | 34 |
+| Passes, but the earliest row rests on the reviewer because no opening balance is printed | 55 |
+| Still can't be proven, needs approval with a reason | 26 |
+| Has a missing or extra row to add or remove first | 1 |
+
+The median fix is one row. Submitting the first 89 again with one wrong digit: 34 stopped because the checks failed, 55
+because the value isn't printed on the page, 0 accepted. A wrong in/out choice on an unprovable earliest row would not be
+caught, so the screen says so.
 
 **Against the upstream script** (default settings, my corpus, `bench/baseline_compare.py`): it returned 0 correct rows out of
 4,300 across 97 statements. I do not treat that as a fair headline, because the corpus is deliberately more varied
@@ -112,6 +149,8 @@ Speed: about 0.1 s per 1–3 page statement per core on my two-core machine (1,0
 - **Unsigned amounts with no balance** (one column, no sign, no running balance) are ambiguous. They go to review.
 - **Day-first vs month-first** is inferred from the whole statement; a statement where every date is valid both ways
   is assumed day-first with a warning.
+- **The review screen is for one person on one machine.** It has no sign-in, trusts the name given with `--by`, and only
+  listens on 127.0.0.1. No real operations team has used it.
 - **Conservative by design.** 89 of the 116 reviewed statements were right. That is the price of not accepting a wrong
   one; `allow_unverified` and `strict_edges` move the line.
 - **No LLM or OCR fallback is built.** The review queue is where one would attach: re-run only the files that failed
@@ -128,9 +167,15 @@ stmtflow/amounts.py    money and date parsing as printed (parentheses, trailing 
 stmtflow/chain.py      balance-chain walk: direction, sign resolution, breaks
 stmtflow/validate.py   statement-level checks and the accept / review decision
 stmtflow/pipeline.py   extract() and process_batch(): cache, pool, folders, run log, layout registry
+stmtflow/review.py     corrections, re-checks and the decision log
+stmtflow/webapp.py     the review screen
+stmtflow/dashboard.py  the numbers and the page
+stmtflow/store.py      output files and names
 stmtflow/synth.py      synthetic statements with exact ground truth
-bench/                 run_bench, tamper_bench, baseline_compare (+ vendored upstream script, MIT)
+bench/                 run_bench, tamper_bench, review_bench, baseline_compare (+ vendored upstream script, MIT)
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to help.
 
 ## Licence
 
